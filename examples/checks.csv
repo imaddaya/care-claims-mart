@@ -1,0 +1,7 @@
+claim_id,service_date,provider,category,status,amount
+CC-001,2026-10-02,Cedar Clinic,Consultation,Approved,85.00
+CC-001,2026-10-02,Cedar Clinic,Consultation,Approved,99.00
+CC-019,2026-12-20,Coast Medical,Lab,Approved,42.10
+CC-020,2026-02-30,Cedar Clinic,Lab,Approved,31.00
+CC-021,2026-12-21,Valley Health,Imaging,Approved,-4.00
+CC-022,2026-12-21,Cedar Clinic,Lab,Unknown,35.00
