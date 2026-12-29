@@ -1,0 +1,122 @@
+import { chromium, firefox, expect } from '@playwright/test';
+import { spawn } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, copyFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import assert from 'node:assert/strict';
+
+const temp = await mkdtemp(join(tmpdir(), 'care-mart-test-'));
+const screenshots = resolve('docs/screenshots');
+await mkdir(screenshots, { recursive: true });
+const base = 'http://127.0.0.1:8189';
+const server = spawn(process.env.PYTHON || 'python', ['app.py', '--db', join(temp, 'test.sqlite'), '--port', '8189'], { stdio: ['ignore', 'pipe', 'pipe'] });
+let output = '';
+server.stderr.on('data', d => { output += d; });
+server.stdout.on('data', d => { output += d; });
+const browsers = [];
+try {
+  let ready = false;
+  for (let i = 0; i < 80; i++) {
+    try { const r = await fetch(`${base}/api/report`); if (r.ok) { ready = true; break; } } catch {}
+    if (server.exitCode !== null) throw Error(`Server exited: ${output}`);
+    await new Promise(r => setTimeout(r, 100));
+  }
+  assert.ok(ready, output);
+  const browser = await chromium.launch(); browsers.push(browser);
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, recordVideo: { dir: join(temp, 'video'), size: {width: 1280, height: 890} } });
+  const page = await context.newPage();
+  const pageErrors = []; page.on('pageerror', e => pageErrors.push(String(e)));
+  await page.goto(base);
+  await expect(page.locator('#claims')).toHaveText('0');
+  await expect(page.locator('#batches')).toContainText('No imports yet');
+  await page.screenshot({path: join(screenshots, 'empty.png')});
+  const upload = async (file, message) => {
+    await page.locator('#file').setInputFiles(file);
+    await page.getByRole('button', {name: 'Import file'}).click();
+    await expect(page.locator('#upload-status')).toContainText(message);
+    await expect(page.locator('#report-status')).toContainText('up to date');
+  };
+  await upload('examples/sample.csv', '18 loaded, 0 duplicates skipped, 0 rejected');
+  await expect(page.locator('#claims')).toHaveText('18');
+  await upload('examples/sample.csv', '0 loaded, 18 duplicates skipped, 0 rejected');
+  await expect(page.locator('#claims')).toHaveText('18');
+  await upload('examples/checks.csv', '1 loaded, 1 duplicates skipped, 4 rejected');
+  await expect(page.locator('#claims')).toHaveText('19');
+  await page.getByRole('button', {name: 'View rows for batch 3', exact:true}).click();
+  await expect(page.locator('#audit-rows tr')).toHaveCount(6);
+  await expect(page.locator('#audit')).toContainText('existing fact preserved');
+  await page.locator('#audit').scrollIntoViewIfNeeded();
+  await page.screenshot({path: join(screenshots, 'row-audit.png')});
+  await page.getByRole('button', {name: 'Close', exact:true}).click();
+  await page.locator('#month').selectOption('2026-12');
+  await page.locator('#provider').selectOption({label:'Cedar Clinic'});
+  await page.locator('#status').selectOption('Approved');
+  await expect(page.locator('#claims')).toHaveText('2');
+  await expect(page.locator('#amount')).toHaveText('161.50');
+  await page.locator('#status').selectOption('Rejected');
+  await expect(page.locator('#claims')).toHaveText('0');
+  await expect(page.locator('#monthly')).toContainText('No claims match');
+  await page.getByRole('button', {name:'Reset filters'}).click();
+  await expect(page.locator('#claims')).toHaveText('19');
+  await page.locator('#month').selectOption('2026-12');
+  await expect(page.locator('#claims')).toHaveText('7');
+  const downloading = page.waitForEvent('download');
+  await page.getByRole('link', {name:'Export filtered claims'}).click();
+  const download = await downloading;
+  assert.equal(download.suggestedFilename(), 'claims-report.csv');
+  const csv = await readFile(await download.path(), 'utf8');
+  assert.equal(csv.trim().split(/\r?\n/).length, 8);
+  assert.ok(!csv.includes('2026-11-'));
+  await page.locator('#file').setInputFiles({name:'invalid.csv',mimeType:'text/csv',buffer:Buffer.from('wrong,columns\nx,y')});
+  await page.getByRole('button', {name:'Import file'}).click();
+  await expect(page.locator('#upload-status')).toContainText('Import failed');
+  await expect(page.locator('#batches tr')).toHaveCount(3);
+  await page.route('**/api/report?**', route => route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Controlled temporary outage'})}));
+  await page.locator('#month').selectOption('2026-11');
+  await expect(page.locator('#report-status')).toContainText('Previous figures may be out of date');
+  await expect(page.locator('#retry')).toBeVisible();
+  await page.unroute('**/api/report?**');
+  await page.getByRole('button', {name:'Retry loading'}).click();
+  await expect(page.locator('#claims')).toHaveText('6');
+  let delayed = false;
+  await page.route('**/api/report?**', async route => {
+    if (route.request().url().includes('2026-10')) { delayed = true; await new Promise(r => setTimeout(r, 350)); }
+    await route.continue();
+  });
+  await page.locator('#month').selectOption('2026-10');
+  await page.locator('#month').selectOption('2026-12');
+  await expect(page.locator('#claims')).toHaveText('7');
+  await page.waitForTimeout(600);
+  assert.ok(delayed);
+  await expect(page.locator('#month')).toHaveValue('2026-12');
+  await expect(page.locator('#claims')).toHaveText('7');
+  await page.unroute('**/api/report?**');
+  await page.getByRole('button', {name:'Reset filters'}).click();
+  await expect(page.locator('#claims')).toHaveText('19');
+  await page.locator('#file').setInputFiles([]);
+  await page.goto(base);
+  await expect(page.locator('#claims')).toHaveText('19');
+  await page.screenshot({path:join(screenshots,'dashboard.png'),fullPage:true});
+  await page.setViewportSize({width:390,height:844});
+  await page.screenshot({path:join(screenshots,'mobile.png'),fullPage:true});
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.locator('#month').selectOption('2026-12');
+  await expect(page.locator('#claims')).toHaveText('7');
+  const video = page.video();
+  await context.close();
+  await copyFile(await video.path(),join(screenshots,'workflow.webm'));
+  assert.deepEqual(pageErrors, []);
+  const ff = await firefox.launch(); browsers.push(ff);
+  const ffPage = await ff.newPage({viewport:{width:1280,height:900}});
+  await ffPage.goto(base);
+  await expect(ffPage.locator('#claims')).toHaveText('19');
+  await ffPage.locator('#month').selectOption('2026-12');
+  await expect(ffPage.locator('#claims')).toHaveText('7');
+  await ffPage.getByRole('button',{name:'Reset filters'}).click();
+  await expect(ffPage.locator('#claims')).toHaveText('19');
+  console.log('PASS: empty state, real CSV load/reimport/conflict audit, combined filters, exact totals, export, invalid upload, outage/retry, late response, persistence, mobile layout and Firefox. No page errors.');
+} finally {
+  for (const browser of browsers) await browser.close();
+  if (server.exitCode === null) { server.kill(); await new Promise(r => server.once('exit',r)); }
+  await rm(temp,{recursive:true,force:true});
+}

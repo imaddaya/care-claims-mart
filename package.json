@@ -1,0 +1,8 @@
+{
+  "name": "care-claims-mart-browser-checks",
+  "private": true,
+  "version": "1.0.0",
+  "engines": {"node": ">=24 <25"},
+  "scripts": {"test": "node tests/browser.mjs"},
+  "devDependencies": {"@playwright/test": "1.66.1"}
+}
